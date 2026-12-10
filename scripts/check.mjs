@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { checkHealth, discoverEndpoint } from '../src/game-endpoint.mjs'
 import { resolveGameDirectories } from '../src/paths.mjs'
 import { createEventId, WORK_EVENT_SOURCE } from '../src/protocol.mjs'
-import { flushOutboxAsync, readState, shouldSpawnFlush } from '../src/outbox.mjs'
+import { flushOutboxAsync, hasPendingEventsSync, readState, shouldSpawnFlush } from '../src/outbox.mjs'
 import { secureWorkDirectoryAsync } from '../src/work-files.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -106,11 +106,14 @@ function checkManifests() {
   }
 }
 
-async function startMockGameServer(token) {
+async function startMockGameServer(token, options = {}) {
   /** @type {Array<{version:number,source:string,id:string,type:string,at:number}>} */
   const received = []
   const seen = new Set()
   let forceRateLimit = false
+  let batchCalls = 0
+  let singleCalls = 0
+  const batchLimit = options.batchLimit ?? 256
 
   const server = createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${token}`) {
@@ -120,13 +123,14 @@ async function startMockGameServer(token) {
     }
     if (req.method === 'GET' && req.url === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, role: 'piggy-work-events', version: 1 }))
+      res.end(JSON.stringify({ ok: true, role: 'piggy-work-events', version: 1, ...(batchLimit ? { batchLimit } : {}) }))
       return
     }
     if (req.method === 'POST' && req.url === '/events') {
       const chunks = []
       req.on('data', chunk => chunks.push(chunk))
       req.on('end', () => {
+        singleCalls++
         if (forceRateLimit) {
           res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3' })
           res.end(JSON.stringify({ ok: false, reason: 'rate limited' }))
@@ -144,6 +148,31 @@ async function startMockGameServer(token) {
       })
       return
     }
+    if (req.method === 'POST' && req.url === '/events/batch' && batchLimit) {
+      const chunks = []
+      req.on('data', chunk => chunks.push(chunk))
+      req.on('end', () => {
+        batchCalls++
+        if (forceRateLimit) {
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3' })
+          res.end(JSON.stringify({ ok: false, reason: 'rate limited' }))
+          return
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const results = body.events.map(event => {
+          const key = `${event.source}:${event.id}`
+          const isDup = seen.has(key)
+          if (!isDup) {
+            seen.add(key)
+            received.push(event)
+          }
+          return { ok: true, id: event.id, status: isDup ? 'duplicate' : 'applied', disposition: 'applied' }
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, results }))
+      })
+      return
+    }
     res.writeHead(404)
     res.end()
   })
@@ -154,6 +183,7 @@ async function startMockGameServer(token) {
   return {
     port: address.port,
     received,
+    stats: () => ({ batchCalls, singleCalls }),
     setRateLimit(flag) { forceRateLimit = flag },
     close: () => new Promise(resolvePromise => server.close(resolvePromise)),
   }
@@ -367,13 +397,15 @@ async function runIntegration() {
     const pendingAfter = readdirSync(eventsDir).filter(f => f.endsWith('.json'))
     assert.equal(pendingAfter.length, 0, '补投完成后发件箱应清空')
     assert.equal(server.received.length, 5)
+    assert.equal(server.stats().batchCalls, 1, '支持 batchLimit 时 5 条积压应合并为 1 次批量提交')
+    assert.equal(server.stats().singleCalls, 0)
     assert.deepEqual(
       server.received.map(e => e.type).sort(),
       ['agentError', 'message', 'tool', 'toolError', 'turn']
     )
     assert.ok(server.received.every(e => e.source === WORK_EVENT_SOURCE && e.version === 1))
 
-    // 3. 验证 429 Retry-After 退避与过期事件保留
+    // 3. 验证 429 Retry-After 退避与过期事件移入 expired/ 保留现场
     server.setRateLimit(true)
     assert.equal(await runHookProcess({
       hookEventName: 'PostToolUse',
@@ -391,7 +423,7 @@ async function runIntegration() {
     assert.equal(shouldSpawnFlush(dataDir, stateAfter429, true, Date.now()), false, '退避窗口内不应立即拉起 flush')
     assert.equal(readdirSync(eventsDir).filter(f => f.endsWith('.json')).length, 1, '429 时事件文件必须保留')
 
-    // 写入超过 7 天接收窗口的过期事件，解除 429 并跳过退避直接测试过期保留
+    // 写入超过 7 天接收窗口的过期事件，解除 429 并跳过退避直接测试过期归档隔离
     server.setRateLimit(false)
     const expiredId = createEventId(['expired-test', 1])
     writeFileSync(
@@ -405,7 +437,10 @@ async function runIntegration() {
     await runFlushProcess(testEnv)
     await waitForFlushIdle(dataDir)
     const remainingFiles = readdirSync(eventsDir).filter(f => f.endsWith('.json'))
-    assert.deepEqual(remainingFiles, [`${expiredId}.json`], '过期事件应保留现场，有效事件应补投清除')
+    assert.deepEqual(remainingFiles, [], '过期事件应移出 events/ 不再阻塞后续扫描')
+    assert.equal(hasPendingEventsSync(dataDir), false, 'events/ 清空后不应反复派生 --flush')
+    const expiredFiles = readdirSync(join(dataDir, 'expired')).filter(f => f.endsWith('.json'))
+    assert.deepEqual(expiredFiles, [`${expiredId}.json`], '过期事件必须保留在 expired/ 现场')
 
     // 4. 验证 CLI 安装器自定义目录安装与卸载隔离
     const customTarget = join(root, 'custom-install')

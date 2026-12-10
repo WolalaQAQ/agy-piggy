@@ -8,18 +8,18 @@ import {
   linkSync,
   lstatSync,
   mkdirSync,
+  opendirSync,
   openSync,
-  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { lstat, open, opendir, unlink } from 'node:fs/promises'
+import { lstat, open, opendir, rename, unlink } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { join } from 'node:path'
-import { checkHealth, discoverEndpoint, postWorkEvent } from './game-endpoint.mjs'
+import { checkHealth, closeEndpointAgent, discoverEndpoint, postWorkEvent, postWorkEventsBatch } from './game-endpoint.mjs'
 import { validateWorkEvent } from './protocol.mjs'
 import { secureWorkDirectoryAsync } from './work-files.mjs'
 
@@ -27,8 +27,13 @@ const MAX_LOG_BYTES = 262144
 const MAX_STATE_BYTES = 262144
 const MAX_EVENT_BYTES = 1024
 const LOCK_STALE_MS = 60000
+const LOCK_RENEW_MS = 20000
 const BACKLOG_RETRY_COOLDOWN_MS = 15000
 const MAX_SCAN_PER_PASS = 4096
+const CLIENT_MAX_BATCH = 256
+const SINGLE_FALLBACK_BUDGET = 128
+const BATCH_YIELD_MS = 20
+const SINGLE_YIELD_MS = 40
 const EVENT_FILE_NAME = /^[a-f0-9]{64}\.json$/
 
 /** @typedef {{userSteps: Record<string, number>, stopAnchors: Record<string, string>}} CursorState */
@@ -169,14 +174,19 @@ export function enqueueSync(dataDir, event) {
   }
 }
 
-/** @param {string} dataDir @returns {boolean} */
+/** O(1) 检测是否存在待投事件，不分配全目录数组。 @param {string} dataDir @returns {boolean} */
 export function hasPendingEventsSync(dataDir) {
   const eventsDir = join(dataDir, 'events')
+  let dir
   try {
-    for (const name of readdirSync(eventsDir)) {
-      if (EVENT_FILE_NAME.test(name)) return true
+    dir = opendirSync(eventsDir)
+    let entry
+    while ((entry = dir.readSync()) !== null) {
+      if (EVENT_FILE_NAME.test(entry.name)) return true
     }
-  } catch {}
+  } catch {} finally {
+    try { dir?.closeSync() } catch {}
+  }
   return false
 }
 
@@ -224,16 +234,28 @@ function acquireFlushLock(dataDir) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   const lockPath = join(dataDir, 'flush.lock')
   const token = randomBytes(8).toString('hex')
-  const body = JSON.stringify({ pid: process.pid, startedAt: Date.now(), token })
+  let lastRenewed = Date.now()
+  const body = () => JSON.stringify({ pid: process.pid, startedAt: Date.now(), token })
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600)
-      try { writeFileSync(fd, body, 'utf8') } finally { closeSync(fd) }
-      return () => {
-        try {
-          const current = JSON.parse(readFileSync(lockPath, 'utf8'))
-          if (current?.token === token) unlinkSync(lockPath)
-        } catch {}
+      try { writeFileSync(fd, body(), 'utf8') } finally { closeSync(fd) }
+      return {
+        renewIfNeeded() {
+          const nowMs = Date.now()
+          if (nowMs - lastRenewed < LOCK_RENEW_MS) return
+          lastRenewed = nowMs
+          try {
+            const current = JSON.parse(readFileSync(lockPath, 'utf8'))
+            if (current?.token === token) writeJsonAtomic(lockPath, { pid: process.pid, startedAt: nowMs, token })
+          } catch {}
+        },
+        release() {
+          try {
+            const current = JSON.parse(readFileSync(lockPath, 'utf8'))
+            if (current?.token === token) unlinkSync(lockPath)
+          } catch {}
+        },
       }
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error
@@ -283,6 +305,11 @@ async function removeFileSafe(filePath) {
   }
 }
 
+/** @param {number} ms */
+function sleep(ms) {
+  return new Promise(resolvePromise => setTimeout(resolvePromise, ms))
+}
+
 /** @param {unknown} error */
 function describeDeliveryError(error) {
   if (['ENOENT', 'EACCES', 'EPERM', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT'].includes(/** @type {any} */ (error)?.code)) {
@@ -296,13 +323,13 @@ function describeDeliveryError(error) {
 }
 
 /**
- * 后台排干本地发件箱中的所有待投事件。
+ * 后台排干本地发件箱中的所有待投事件；支持批量提交与过期隔离。
  * @param {{dataDir: string, gameDirectories: string[], timeoutMs?: number}} options
  */
 export async function flushOutboxAsync(options) {
   const { dataDir, gameDirectories, timeoutMs } = options
-  const releaseLock = acquireFlushLock(dataDir)
-  if (!releaseLock) return { sent: 0, skipped: true }
+  const lock = acquireFlushLock(dataDir)
+  if (!lock) return { sent: 0, skipped: true }
 
   let sent = 0
   try {
@@ -313,6 +340,7 @@ export async function flushOutboxAsync(options) {
     }
 
     const eventsDir = join(dataDir, 'events')
+    const expiredDir = join(dataDir, 'expired')
     await secureWorkDirectoryAsync(dataDir, state.verifiedPaths)
     await secureWorkDirectoryAsync(eventsDir, state.verifiedPaths)
     state.lastFlushAttemptAt = Date.now()
@@ -328,13 +356,119 @@ export async function flushOutboxAsync(options) {
       return { sent: 0, missingEndpoint: true }
     }
 
-    await checkHealth(endpoint, timeoutMs ?? 5000)
+    const health = await checkHealth(endpoint, timeoutMs ?? 5000)
+    let batchLimit = Number.isInteger(health?.batchLimit) && health.batchLimit >= 2
+      ? Math.min(CLIENT_MAX_BATCH, health.batchLimit)
+      : 1
+
+    let expiredReady = false
+    /** @param {string} filePath @param {string} name */
+    async function moveToExpired(filePath, name) {
+      if (!expiredReady) {
+        await secureWorkDirectoryAsync(expiredDir, state.verifiedPaths)
+        expiredReady = true
+      }
+      try {
+        await rename(filePath, join(expiredDir, name))
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+      }
+    }
 
     let reportedExpired = false
+
+    /**
+     * @param {Array<{filePath: string, name: string, event: import('./protocol.mjs').WorkEvent}>} batch
+     * @returns {Promise<{delivered: number, aborted: boolean}>}
+     */
+    async function sendBatch(batch) {
+      if (batch.length === 0) return { delivered: 0, aborted: false }
+      lock.renewIfNeeded()
+      if (batchLimit >= 2 && batch.length >= 2) {
+        try {
+          const results = await postWorkEventsBatch(endpoint, batch.map(item => item.event), { timeoutMs })
+          let delivered = 0
+          let hitRateLimit = false
+          for (let index = 0; index < batch.length; index++) {
+            const item = batch[index]
+            const res = results[index]
+            if (res && res.ok === true && ['applied', 'duplicate', 'ignored'].includes(res.status)) {
+              await removeFileSafe(item.filePath)
+              sent++
+              delivered++
+              continue
+            }
+            if (res && res.ok === false && res.status === 422) {
+              await moveToExpired(item.filePath, item.name).catch(() => {})
+              continue
+            }
+            if (res && res.ok === false && res.status === 429) {
+              hitRateLimit = true
+              continue
+            }
+            if (res && res.ok === false && res.status === 409) {
+              writeLog(dataDir, '事件与游戏已有收据冲突（HTTP 409），已保留现场')
+              continue
+            }
+          }
+          if (hitRateLimit) {
+            state.backoffUntil = Date.now() + 60000
+            writeLog(dataDir, `收到游戏 429 限流，已退避至 ${new Date(state.backoffUntil).toISOString()}`)
+            return { delivered, aborted: true }
+          }
+          return { delivered, aborted: false }
+        } catch (error) {
+          if (error?.status === 404) {
+            batchLimit = 1
+          } else if (error?.status === 429) {
+            state.backoffUntil = Date.now() + Number(error.retryAfterMs || 60000)
+            writeLog(dataDir, `收到游戏 429 限流，已按 Retry-After 退避至 ${new Date(state.backoffUntil).toISOString()}`)
+            return { delivered: 0, aborted: true }
+          } else {
+            writeLog(dataDir, `游戏投递暂不可用，等待下次重试：${describeDeliveryError(error)}`)
+            return { delivered: 0, aborted: true }
+          }
+        }
+      }
+
+      // 单条模式（单事件或旧版游戏回退）：温和退让，避免把旧版桌宠打满。
+      let delivered = 0
+      for (let index = 0; index < batch.length; index++) {
+        const item = batch[index]
+        lock.renewIfNeeded()
+        try {
+          await postWorkEvent(endpoint, item.event, { timeoutMs })
+          await removeFileSafe(item.filePath)
+          sent++
+          delivered++
+          if (batchLimit === 1 && index + 1 < batch.length) await sleep(SINGLE_YIELD_MS)
+        } catch (error) {
+          if (error?.status === 429) {
+            state.backoffUntil = Date.now() + Number(error.retryAfterMs || 60000)
+            writeLog(dataDir, `收到游戏 429 限流，已按 Retry-After 退避至 ${new Date(state.backoffUntil).toISOString()}`)
+            return { delivered, aborted: true }
+          }
+          if (error?.status === 422) {
+            await moveToExpired(item.filePath, item.name).catch(() => {})
+            continue
+          }
+          if (error?.status === 409) {
+            writeLog(dataDir, `事件被游戏拒绝（${describeDeliveryError(error)}），已保留现场`)
+            continue
+          }
+          writeLog(dataDir, `游戏投递暂不可用，等待下次重试：${describeDeliveryError(error)}`)
+          return { delivered, aborted: true }
+        }
+      }
+      return { delivered, aborted: false }
+    }
+
     for (let pass = 0; pass < 2; pass++) {
       let deliveredInPass = 0
       let abortedPass = false
       let scanned = 0
+      /** @type {Array<{filePath: string, name: string, event: import('./protocol.mjs').WorkEvent}>} */
+      let batch = []
       const reader = await opendir(eventsDir)
       try {
         while (scanned++ < MAX_SCAN_PER_PASS) {
@@ -350,8 +484,9 @@ export async function flushOutboxAsync(options) {
           } catch (error) {
             if (error?.code === 'ENOENT') continue
             if (error?.status === 422 && error?.code === 'EXPIRED' && `${event?.id}.json` === entry.name) {
+              try { await moveToExpired(filePath, entry.name) } catch {}
               if (!reportedExpired) {
-                writeLog(dataDir, '发件箱存在超过七天接收窗口的事件，已保留，不再自动投递')
+                writeLog(dataDir, '发件箱存在超过七天接收窗口的事件，已移至 expired/ 保留，不再自动投递')
                 reportedExpired = true
               }
               continue
@@ -360,26 +495,28 @@ export async function flushOutboxAsync(options) {
             continue
           }
 
-          try {
-            await postWorkEvent(endpoint, event, { timeoutMs })
-            await removeFileSafe(filePath)
-            sent++
-            deliveredInPass++
-          } catch (error) {
-            if (error?.status === 429) {
-              state.backoffUntil = Date.now() + Number(error.retryAfterMs || 60000)
-              writeLog(dataDir, `收到游戏 429 限流，已按 Retry-After 退避至 ${new Date(state.backoffUntil).toISOString()}`)
+          batch.push({ filePath, name: entry.name, event })
+          const targetSize = batchLimit >= 2 ? batchLimit : 1
+          if (batch.length >= targetSize) {
+            const current = batch
+            batch = []
+            const out = await sendBatch(current)
+            deliveredInPass += out.delivered
+            if (out.aborted) {
               abortedPass = true
               break
             }
-            if (error?.status === 422 || error?.status === 409) {
-              writeLog(dataDir, `事件被游戏拒绝（${describeDeliveryError(error)}），已保留现场`)
-              continue
+            if (batchLimit === 1 && sent >= SINGLE_FALLBACK_BUDGET) {
+              abortedPass = true
+              break
             }
-            writeLog(dataDir, `游戏投递暂不可用，等待下次重试：${describeDeliveryError(error)}`)
-            abortedPass = true
-            break
+            await sleep(batchLimit >= 2 ? BATCH_YIELD_MS : SINGLE_YIELD_MS)
           }
+        }
+        if (!abortedPass && batch.length > 0) {
+          const out = await sendBatch(batch)
+          deliveredInPass += out.delivered
+          if (out.aborted) abortedPass = true
         }
       } finally {
         await reader.close()
@@ -395,6 +532,7 @@ export async function flushOutboxAsync(options) {
     }
     return { sent, error: true }
   } finally {
-    releaseLock()
+    closeEndpointAgent()
+    lock.release()
   }
 }
