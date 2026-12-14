@@ -2,6 +2,23 @@
 
 [中文](CHANGELOG.md) | English
 
+## [0.2.0] - 2026-12-14
+
+### Features
+- Added full support for the native Rust desktop pet [piggy](https://github.com/CLICGGER-TYPES/piggy) (v0.1.3+): prioritized `$DSH_HOME/dsh-piggy/desktop-app.json` (and `~/.dsh/dsh-piggy/desktop-app.json`) in automatic discovery and added Windows `%LOCALAPPDATA%/Piggy`, supporting both portable `save-data/` and standard installs without manual configuration.
+- Stripped Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) produced by Rust path canonicalization before resolving discovered endpoint paths.
+- Added batch work-event delivery (`POST /events/batch`, up to 256 events per batch with single-event fallback), compatibility with native Rust `piggy` single-event `POST /events` responses (`accepted`/`duplicate`), O(1) pending-event probing, flush lock renewal and archiving expired events into `expired/`.
+- Updated Windows `endpoint.json` private ACL verification to accept both standard per-user inherited ACLs (`SYSTEM`, `Administrators`, and the current user) and legacy single-user protected DACLs while rejecting broader access.
+- Fixed in-place upgrades via `npx agy-piggy@latest` when an older version was installed with `agy plugin install`, preserving any user `config.json` across upgrades.
+
+### Design Rationale
+- Prioritizing `desktop-app.json` connects automatically to the active native Rust `piggy` instance (portable or standard) without manual path edits while preserving fallback for legacy `dsh-piggy` and standalone full saves.
+- Batch submission, lock renewal and `expired/` isolation reduce write amplification and repeated scanning when draining offline backlogs while keeping synchronous hooks fast and context overhead at zero.
+
+### Notes & Caveats
+- Upgrade from `0.1.1` with `npx agy-piggy@latest` or `agy plugin install ./agy-piggy`; your local outbox queue and cursors are preserved.
+- Publish only the generated `dist/agy-piggy-0.2.0.tgz` tarball; the repository root keeps `"private": true`.
+
 ## [0.1.1] - 2026-11-21
 
 ### Features

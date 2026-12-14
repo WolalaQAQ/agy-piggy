@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmdirSync,
   rmSync,
   writeFileSync,
@@ -30,13 +31,41 @@ const RUNTIME_ITEMS = [
   'src',
 ]
 
-/** @returns {boolean} */
-function hasAgyCli() {
+/** @returns {{available: boolean, installed: boolean}} */
+function probeAgyCli() {
   const probe = spawnSync('agy', ['plugin', 'list', '--json'], {
     encoding: 'utf8',
     windowsHide: true,
   })
-  return !probe.error && probe.status === 0
+  if (probe.error || probe.status !== 0) return { available: false, installed: false }
+  try {
+    const list = JSON.parse(probe.stdout || '[]')
+    const installed = Array.isArray(list) && list.some(item => item?.name === 'agy-piggy')
+    return { available: true, installed }
+  } catch {
+    return { available: true, installed: false }
+  }
+}
+
+/** @param {string} target @returns {Buffer | null} */
+function readUserConfigBackup(target) {
+  const configPath = join(target, 'config.json')
+  try {
+    const stat = lstatSync(configPath)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) return null
+    return readFileSync(configPath)
+  } catch {
+    return null
+  }
+}
+
+/** @param {string} target @param {Buffer | null} backup */
+function restoreUserConfigBackup(target, backup) {
+  if (!backup || !existsSync(target)) return
+  const configPath = join(target, 'config.json')
+  if (!existsSync(configPath)) {
+    writeFileSync(configPath, backup)
+  }
 }
 
 /** @param {string} target */
@@ -79,11 +108,17 @@ function copyRuntimeBundle(target) {
   }
 }
 
-function installViaNativeCli() {
+function installViaNativeCli(alreadyInstalled) {
   const stageBase = mkdtempSync(join(tmpdir(), 'agy-piggy-stage-'))
   try {
     const stagePluginDir = join(stageBase, 'agy-piggy')
     copyRuntimeBundle(stagePluginDir)
+    if (alreadyInstalled) {
+      spawnSync('agy', ['plugin', 'uninstall', 'agy-piggy'], {
+        encoding: 'utf8',
+        windowsHide: true,
+      })
+    }
     const res = spawnSync('agy', ['plugin', 'install', stagePluginDir], {
       encoding: 'utf8',
       windowsHide: true,
@@ -98,7 +133,8 @@ function installViaNativeCli() {
 export function installAgy(options = {}) {
   const defaultTarget = join(homedir(), '.gemini', 'config', 'plugins', 'agy-piggy')
   const target = resolve(options.target || defaultTarget)
-  const useNativeCli = !options.target && hasAgyCli()
+  const cli = options.target ? { available: false, installed: false } : probeAgyCli()
+  const useNativeCli = cli.available
 
   if (options.uninstall) {
     let removed = removeExistingManagedTarget(target, useNativeCli)
@@ -112,9 +148,12 @@ export function installAgy(options = {}) {
     return { mode: 'uninstall', target, removed }
   }
 
+  const configBackup = readUserConfigBackup(target)
+
   if (useNativeCli && !options.copy) {
     removeExistingManagedTarget(target, true)
-    if (installViaNativeCli()) {
+    if (installViaNativeCli(cli.installed)) {
+      restoreUserConfigBackup(target, configBackup)
       return { mode: 'agy-cli', target }
     }
   }
@@ -123,6 +162,7 @@ export function installAgy(options = {}) {
   mkdirSync(dirname(target), { recursive: true })
   copyRuntimeBundle(target)
   writeFileSync(join(target, MANAGED_MARKER), 'agy-piggy-managed-v1\n', 'utf8')
+  restoreUserConfigBackup(target, configBackup)
   return { mode: 'copy', target }
 }
 

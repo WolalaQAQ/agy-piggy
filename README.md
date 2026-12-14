@@ -2,15 +2,15 @@
 
 中文 | [English](README.en.md)
 
-AGY Piggy 是一个自包含的 Antigravity 插件，让 [dsh-piggy](https://github.com/CLICGGER-TYPES/dsh-piggy) 桌宠随你在 Antigravity 中的工作成长。
+AGY Piggy 是一个自包含的 Antigravity 插件，让新版 Rust 原生桌宠 [piggy](https://github.com/CLICGGER-TYPES/piggy) 或旧版 [dsh-piggy](https://github.com/CLICGGER-TYPES/dsh-piggy) 随你在 Antigravity 中的工作成长。
 
-插件通过 Antigravity 原生 `hooks.json` 监听对话输入、工具执行和回合结束事件，在本地发件箱落盘后由后台独立进程投递到游戏的官方工作事件 HTTP 接口（`source: "antigravity"`）。插件不注入规则、技能或 MCP 工具，不占用模型上下文，也不分发或启动桌宠。
+插件通过 Antigravity 原生 `hooks.json` 监听对话输入、工具执行和回合结束事件，在本地发件箱落盘后由后台独立进程投递（支持单条与批量接口）到桌宠的官方工作事件 HTTP 接口（`source: "antigravity"`）。插件不注入规则、技能或 MCP 工具，不占用模型上下文，也不分发或启动桌宠。
 
 | 组件 | 要求 |
 |---|---|
 | Node.js | 22.0 或以上（需在 `PATH` 中） |
-| dsh-piggy | 支持工作事件协议 v1，启用「外部连接」或以 `--work-events` 启动 |
-| 插件版本 | 0.1.1 |
+| 桌面小猪 | 推荐 Rust 原生版 [piggy](https://github.com/CLICGGER-TYPES/piggy)（工作事件接口默认开启）；同时兼容旧版 [dsh-piggy](https://github.com/CLICGGER-TYPES/dsh-piggy)（需开启「外部连接」或 `--work-events`） |
+| 插件版本 | 0.2.0 |
 
 ## 快速开始
 
@@ -22,7 +22,7 @@ AGY Piggy 是一个自包含的 Antigravity 插件，让 [dsh-piggy](https://git
 npx agy-piggy@latest
 ```
 
-命令会拉取插件并自动调用本机 `agy plugin install` 完成注册与启用（无 `agy` CLI 时自动回退托管复制到 `~/.gemini/config/plugins/agy-piggy`）。固定版本可使用 `npx agy-piggy@0.1.1`。
+命令会拉取插件并自动调用本机 `agy plugin install` 完成注册与启用（无 `agy` CLI 时自动回退托管复制到 `~/.gemini/config/plugins/agy-piggy`）。固定版本可使用 `npx agy-piggy@0.2.0`。
 
 不使用 npm 时，可以克隆仓库后通过 Antigravity CLI 安装：
 
@@ -37,7 +37,10 @@ agy plugin install ./agy-piggy
 
 ### 2. 开启桌宠工作事件接口
 
-在 dsh-piggy 桌面设置中开启「外部连接」，或以 `--work-events` 参数启动游戏。之后在 Antigravity 正常对话与调用工具即可自动投递事件。
+- **新版 Rust `piggy`（推荐）**：直接启动 `piggy` 即可，本机工作事件接口默认开启并会自动发布位置，便携版和安装版都无需手填路径。
+- **旧版 Electron `dsh-piggy`**：在桌面设置中开启「外部连接」，或以 `--work-events` 参数启动游戏。
+
+之后在 Antigravity 正常对话与调用工具即可自动投递事件。
 
 ## 事件映射与去重
 
@@ -49,7 +52,7 @@ agy plugin install ./agy-piggy
 | `PostToolUse` | `tool` / `toolError` | 无 `error` 字段记为 `tool`，含非空 `error` 记为 `toolError`；跳过 `enter_plan_mode` 与 `exit_plan_mode` |
 | `Stop` | `turn` / `agentError` | `terminationReason === "ERROR"` 记为 `agentError`；`NO_TOOL_CALL` 且 `fullyIdle !== false` 记为 `turn`；忽略 `USER_CANCELED` 等中断 |
 
-Hook 主进程只执行同步落盘与按需派生后台 `--flush` 子进程，不阻塞 Agent 对话循环。收到游戏 `429` 限流响应时按 `Retry-After` 头退避；超过 7 天接收窗口的事件会保留在磁盘上并停止自动投递。
+Hook 主进程只执行同步落盘与按需派生后台 `--flush` 子进程，不阻塞 Agent 对话循环。后台投递支持 `POST /events/batch` 批量提交（单批最多 256 条，旧版自动回退单条）；收到游戏 `429` 限流响应时按 `Retry-After` 头退避；超过 7 天接收窗口的事件会移入 `expired/` 保留现场并停止自动投递。
 
 ## 目录发现与可选配置
 
@@ -58,8 +61,9 @@ Hook 主进程只执行同步落盘与按需派生后台 `--flush` 子进程，�
 1. 显式配置 `config.json` 中的 `gameDirectory` 或环境变量 `AGY_PIGGY_GAME_ENDPOINT`
 2. `PIGGY_OWNER_DOCUMENT_CONFIG` 指定的独立完整档目录
 3. `PIGGY_USERDATA` 指定的用户数据目录（优先检查其 `owner-archive-selection.json` 指向的 `<ownerDocumentPath>.work-events`，再回退 `work-endpoint`）
-4. 系统默认 `piggy` 数据目录（Windows `%APPDATA%/piggy`、macOS `~/Library/Application Support/piggy`、Linux `${XDG_DATA_HOME:-~/.local/share}/piggy`），同样优先识别 `owner-archive-selection.json` 完整档与 `work-endpoint`
-5. 桌面标记文件 `$DSH_HOME/dsh-piggy/desktop-app.json`（或 `~/.dsh/dsh-piggy/desktop-app.json`）及旧版 `dsh-piggy` / `dsh-piggy-desktop` 目录
+4. 桌面标记文件 `$DSH_HOME/dsh-piggy/desktop-app.json`（或 `~/.dsh/dsh-piggy/desktop-app.json`）中的 `external.workEndpointDir`（覆盖新版 Rust `piggy` 的便携存档 `save-data/work-endpoint` 与默认配置）
+5. 系统默认 `piggy` 数据目录（Windows `%LOCALAPPDATA%/Piggy` 与 `%APPDATA%/piggy`、macOS `~/Library/Application Support/piggy`、Linux `${XDG_DATA_HOME:-~/.local/share}/piggy`），自动识别 `owner-archive-selection.json` 完整档与 `work-endpoint`
+6. 旧版 `dsh-piggy` / `dsh-piggy-desktop` 目录
 
 如需覆写默认行为，可在安装后的插件目录创建 `config.json`（不随 Git 提交）：
 

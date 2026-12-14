@@ -1,8 +1,8 @@
 {
   "name": "agy-piggy",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
-  "description": "Google Antigravity 工作事件直接联动官方 dsh-piggy 桌宠",
+  "description": "Google Antigravity 工作事件直接联动官方 piggy 与 dsh-piggy 桌宠",
   "type": "module",
   "license": "MIT",
   "author": {

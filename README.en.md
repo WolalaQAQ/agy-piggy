@@ -2,15 +2,15 @@
 
 [中文](README.md) | English
 
-AGY Piggy is a self-contained Antigravity plugin that lets your [dsh-piggy](https://github.com/CLICGGER-TYPES/dsh-piggy) desktop pet grow as you work in Antigravity.
+AGY Piggy is a self-contained Antigravity plugin that lets the native Rust [piggy](https://github.com/CLICGGER-TYPES/piggy) desktop pet or legacy [dsh-piggy](https://github.com/CLICGGER-TYPES/dsh-piggy) grow as you work in Antigravity.
 
-The plugin uses Antigravity's native `hooks.json` to observe user prompts, tool calls and turn completions, persists metadata to a local outbox, and delivers work events from a detached background process to the game's official HTTP API (`source: "antigravity"`). It registers no rules, skills or MCP tools, consumes zero model context tokens, and neither bundles nor launches the game.
+The plugin uses Antigravity's native `hooks.json` to observe user prompts, tool calls and turn completions, persists metadata to a local outbox, and delivers work events (single or batch) from a detached background process to the pet's official HTTP API (`source: "antigravity"`). It registers no rules, skills or MCP tools, consumes zero model context tokens, and neither bundles nor launches the game.
 
 | Component | Requirement |
 |---|---|
 | Node.js | 22.0 or later (available in `PATH`) |
-| dsh-piggy | Supports work-event protocol v1, with external connections enabled or launched with `--work-events` |
-| Plugin version | 0.1.1 |
+| Desktop pet | Recommended: native Rust [piggy](https://github.com/CLICGGER-TYPES/piggy) (work-event API enabled by default); also compatible with legacy [dsh-piggy](https://github.com/CLICGGER-TYPES/dsh-piggy) with external connections enabled or `--work-events` |
+| Plugin version | 0.2.0 |
 
 ## Quick start
 
@@ -22,7 +22,7 @@ Install the latest stable release from npm in one command:
 npx agy-piggy@latest
 ```
 
-The installer pulls the package and invokes your local `agy plugin install` to register and enable the plugin (falling back to a managed copy at `~/.gemini/config/plugins/agy-piggy` if the `agy` CLI is unavailable). To pin a version, run `npx agy-piggy@0.1.1`.
+The installer pulls the package and invokes your local `agy plugin install` to register and enable the plugin (falling back to a managed copy at `~/.gemini/config/plugins/agy-piggy` if the `agy` CLI is unavailable). To pin a version, run `npx agy-piggy@0.2.0`.
 
 Without npm, clone the repository and install with the Antigravity CLI:
 
@@ -37,7 +37,10 @@ To uninstall while preserving your event queue in `PLUGIN_DATA`, run `agy plugin
 
 ### 2. Enable the game's work-event API
 
-Enable external connections in dsh-piggy desktop settings, or launch the game with `--work-events`. Then use Antigravity normally.
+- **Native Rust `piggy` (recommended)**: launch `piggy` directly; its local work-event API is enabled by default and publishes its endpoint path automatically for both portable and installed profiles.
+- **Legacy Electron `dsh-piggy`**: enable external connections in desktop settings, or launch the game with `--work-events`.
+
+Then use Antigravity normally.
 
 ## Event mapping and deduplication
 
@@ -49,7 +52,7 @@ The plugin records only event identifiers, types and timestamps, with no chat te
 | `PostToolUse` | `tool` / `toolError` | Emits `tool` without `error`, or `toolError` when `error` is non-empty; skips `enter_plan_mode` and `exit_plan_mode` |
 | `Stop` | `turn` / `agentError` | Emits `agentError` on `ERROR`, and `turn` on `NO_TOOL_CALL` when `fullyIdle !== false`; ignores `USER_CANCELED` and incomplete steps |
 
-The synchronous hook only persists the event and spawns a detached `--flush` child process when needed, keeping the agent loop unblocked. If the game responds with HTTP `429`, delivery backs off according to `Retry-After`. Events older than the 7-day acceptance window remain on disk without further automatic retries.
+The synchronous hook only persists the event and spawns a detached `--flush` child process when needed, keeping the agent loop unblocked. Background delivery supports batch submission via `POST /events/batch` (up to 256 events per request, falling back to single-event delivery on older builds). If the game responds with HTTP `429`, delivery backs off according to `Retry-After`. Events older than the 7-day acceptance window are archived into `expired/` without further automatic retries.
 
 ## Endpoint discovery and optional config
 
@@ -58,8 +61,9 @@ The plugin searches for the game's `endpoint.json` in the following order (read-
 1. Explicit `gameDirectory` in `config.json` or environment variable `AGY_PIGGY_GAME_ENDPOINT`
 2. Owner-document runtime config in `PIGGY_OWNER_DOCUMENT_CONFIG`
 3. Custom `PIGGY_USERDATA` directory (checking `<ownerDocumentPath>.work-events` from `owner-archive-selection.json` first, then `work-endpoint`)
-4. Default platform `piggy` data directory (`%APPDATA%/piggy` on Windows, `~/Library/Application Support/piggy` on macOS, `${XDG_DATA_HOME:-~/.local/share}/piggy` on Linux), checking `owner-archive-selection.json` before `work-endpoint`
-5. Desktop marker files (`$DSH_HOME/dsh-piggy/desktop-app.json` and `~/.dsh/dsh-piggy/desktop-app.json`) and legacy `dsh-piggy` / `dsh-piggy-desktop` directories
+4. Desktop marker files (`$DSH_HOME/dsh-piggy/desktop-app.json` and `~/.dsh/dsh-piggy/desktop-app.json`), covering portable `save-data/work-endpoint` and default profiles of native Rust `piggy`
+5. Default platform `piggy` data directories (`%LOCALAPPDATA%/Piggy` and `%APPDATA%/piggy` on Windows, `~/Library/Application Support/piggy` on macOS, `${XDG_DATA_HOME:-~/.local/share}/piggy` on Linux), checking `owner-archive-selection.json` before `work-endpoint`
+6. Legacy `dsh-piggy` / `dsh-piggy-desktop` directories
 
 To override defaults, create `config.json` inside the installed plugin directory (ignored by Git):
 

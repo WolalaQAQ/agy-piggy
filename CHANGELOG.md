@@ -2,6 +2,23 @@
 
 中文 | [English](CHANGELOG.en.md)
 
+## [0.2.0] - 2026-12-14
+
+### Features
+- 完整适配新一代 Rust 原生桌面端 [piggy](https://github.com/CLICGGER-TYPES/piggy)（v0.1.3+）：默认发现优先读取 `$DSH_HOME/dsh-piggy/desktop-app.json`（及 `~/.dsh/dsh-piggy/desktop-app.json`）并新增 Windows `%LOCALAPPDATA%/Piggy` 目录，便携版 `save-data/` 与安装版均可免配置连通。
+- 自动剥离 Windows 下 Rust 规范化路径中的 `\\?\` 与 `\\?\UNC\` 扩展前缀，避免路径解析错位。
+- 支持批量工作事件投递（`POST /events/batch`，单批最多 256 条，旧版自动回退单条）、兼容新版 Rust `piggy` 单条 `POST /events` 响应（`accepted`/`duplicate`），以及 O(1) 待发探测、后台投递锁续租和超时事件移入 `expired/` 隔离。
+- Windows `endpoint.json` 私有权限校验兼容新版用户目录继承 ACL（仅允许当前用户、`NT AUTHORITY\SYSTEM` 与 `BUILTIN\Administrators`）及旧版单用户保护 DACL。
+- 修复 `npx agy-piggy@latest` 原地升级已通过 `agy plugin install` 安装的旧版时的冲突问题，并在升级时自动保留自定义 `config.json`。
+
+### Design Rationale
+- 将 `desktop-app.json` 提升至默认自动发现首位，可以在不改动用户配置的情况下优先连上当前运行的 Rust `piggy` 便携或默认实例，同时保留旧版 `dsh-piggy`（含完整档）回退。
+- 批量提交、锁续租与 `expired/` 隔离降低了离线积压补投时的磁盘写入放大与扫描开销，同时保持同步 Hook 极速退出与零上下文占用。
+
+### Notes & Caveats
+- 从 `0.1.1` 升级可直接运行 `npx agy-piggy@latest` 或 `agy plugin install ./agy-piggy`，本地事件队列与游标保留不变。
+- `npm publish` 时只发布 `npm run pack:plugin` 生成的 `dist/agy-piggy-0.2.0.tgz`，仓库根目录保留 `"private": true`。
+
 ## [0.1.1] - 2026-11-21
 
 ### Features

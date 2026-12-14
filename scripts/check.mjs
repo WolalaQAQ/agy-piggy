@@ -15,11 +15,11 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkHealth, discoverEndpoint } from '../src/game-endpoint.mjs'
-import { resolveGameDirectories } from '../src/paths.mjs'
+import { checkHealth, discoverEndpoint, postWorkEvent } from '../src/game-endpoint.mjs'
+import { normalizeAbsPath, resolveGameDirectories } from '../src/paths.mjs'
 import { createEventId, WORK_EVENT_SOURCE } from '../src/protocol.mjs'
 import { flushOutboxAsync, hasPendingEventsSync, readState, shouldSpawnFlush } from '../src/outbox.mjs'
-import { secureWorkDirectoryAsync } from '../src/work-files.mjs'
+import { secureWorkDirectoryAsync, verifyPrivateWorkFileAsync } from '../src/work-files.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const HOOK_SCRIPT = join(REPO_ROOT, 'src', 'hook.mjs')
@@ -144,7 +144,11 @@ async function startMockGameServer(token, options = {}) {
           received.push(event)
         }
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, status: isDup ? 'duplicate' : 'applied', disposition: 'applied' }))
+        if (options.rustSingleResponse) {
+          res.end(JSON.stringify({ ok: true, accepted: !isDup, duplicate: isDup, id: event.id }))
+        } else {
+          res.end(JSON.stringify({ ok: true, status: isDup ? 'duplicate' : 'applied', disposition: 'applied' }))
+        }
       })
       return
     }
@@ -442,7 +446,80 @@ async function runIntegration() {
     const expiredFiles = readdirSync(join(dataDir, 'expired')).filter(f => f.endsWith('.json'))
     assert.deepEqual(expiredFiles, [`${expiredId}.json`], '过期事件必须保留在 expired/ 现场')
 
-    // 4. 验证 CLI 安装器自定义目录安装与卸载隔离
+    // 4. 验证新版 Rust piggy 适配：\\?\ 扩展路径、desktop-app.json 优先发现、Windows 继承私有 ACL 与无 status 单条响应
+    assert.equal(
+      normalizeAbsPath('\\\\?\\D:\\portable\\piggy\\save-data\\work-endpoint', 'win32'),
+      'D:\\portable\\piggy\\save-data\\work-endpoint'
+    )
+    assert.equal(normalizeAbsPath('\\\\?\\UNC\\srv\\share\\work-endpoint', 'win32'), '\\\\srv\\share\\work-endpoint')
+    assert.equal(normalizeAbsPath('\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\foo', 'win32'), undefined)
+
+    const rustServer = await startMockGameServer(token, { rustSingleResponse: true })
+    try {
+      const dshHome = join(root, 'dsh-home')
+      const rustWorkDir = join(root, 'portable-piggy', 'save-data', 'work-endpoint')
+      mkdirSync(join(dshHome, 'dsh-piggy'), { recursive: true })
+      mkdirSync(rustWorkDir, { recursive: true })
+      if (process.platform === 'win32') {
+        execFileSync('icacls.exe', [
+          rustWorkDir,
+          '/inheritance:r',
+          '/grant:r', '*S-1-5-18:(OI)(CI)(F)',
+          '/grant:r', '*S-1-5-32-544:(OI)(CI)(F)',
+          '/grant:r', `${process.env.USERNAME}:(OI)(CI)(F)`,
+        ], { stdio: 'ignore' })
+      } else {
+        await secureWorkDirectoryAsync(rustWorkDir)
+      }
+      writeFileSync(
+        join(rustWorkDir, 'endpoint.json'),
+        JSON.stringify({ version: 1, role: 'piggy-work-events', port: rustServer.port, token, pid: process.pid }),
+        { encoding: 'utf8', mode: 0o600 }
+      )
+      const markerWorkDir = process.platform === 'win32' ? `\\\\?\\${resolve(rustWorkDir)}` : resolve(rustWorkDir)
+      writeFileSync(
+        join(dshHome, 'dsh-piggy', 'desktop-app.json'),
+        JSON.stringify({
+          version: 1,
+          pid: process.pid,
+          client: 'piggy',
+          appVersion: '0.1.3',
+          external: { enabled: true, workEndpointDir: markerWorkDir, pair: false },
+        }),
+        'utf8'
+      )
+      const rustDirs = resolveGameDirectories({
+        home: join(root, 'empty-home'),
+        env: { DSH_HOME: dshHome, APPDATA: join(root, 'empty-roaming'), LOCALAPPDATA: join(root, 'empty-local') },
+      })
+      assert.equal(rustDirs[0], resolve(rustWorkDir), 'desktop-app.json 发现目录应排在默认候选首位')
+      const rustEp = await discoverEndpoint(rustDirs)
+      assert.ok(rustEp && rustEp.port === rustServer.port)
+      const singleResp = await postWorkEvent(rustEp, {
+        id: createEventId(['rust-single', 1]),
+        type: 'turn',
+        at: Date.now(),
+      })
+      assert.equal(singleResp.ok, true)
+      assert.equal(singleResp.status, 'applied')
+
+      if (process.platform === 'win32') {
+        const unsafeFile = join(root, 'unsafe-endpoint.json')
+        writeFileSync(unsafeFile, '{}', 'utf8')
+        execFileSync('icacls.exe', [unsafeFile, '/grant', '*S-1-5-32-545:(R)'], { stdio: 'ignore' })
+        let rejected = false
+        try {
+          await verifyPrivateWorkFileAsync(unsafeFile)
+        } catch {
+          rejected = true
+        }
+        assert.equal(rejected, true, '含 Users 读权限的 endpoint.json 必须被拒绝')
+      }
+    } finally {
+      await rustServer.close()
+    }
+
+    // 5. 验证 CLI 安装器自定义目录安装与卸载隔离
     const customTarget = join(root, 'custom-install')
     execFileSync(process.execPath, [BIN_SCRIPT, `--target=${customTarget}`], { encoding: 'utf8' })
     assert.ok(existsSync(join(customTarget, 'plugin.json')), '安装后应存在 plugin.json')

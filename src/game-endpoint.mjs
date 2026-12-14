@@ -148,6 +148,30 @@ export async function checkHealth(endpoint, timeoutMs = DEFAULT_HEALTH_MS) {
 }
 
 /**
+ * 兼容旧版 dsh-piggy（status 字段）与新版 Rust piggy（accepted/duplicate 字段）。
+ * @param {any} value
+ */
+function normalizeSuccess(value) {
+  if (!value || value.ok !== true) {
+    throw new Error('invalid game response')
+  }
+  if (['applied', 'duplicate', 'ignored'].includes(value.status)) {
+    return {
+      ...value,
+      disposition: value.disposition === 'ignored' ? 'ignored' : 'applied',
+    }
+  }
+  if (typeof value.accepted === 'boolean' && typeof value.duplicate === 'boolean') {
+    return {
+      ...value,
+      status: value.duplicate ? 'duplicate' : 'applied',
+      disposition: 'applied',
+    }
+  }
+  throw new Error('invalid game response')
+}
+
+/**
  * 向游戏提交单条工作事件。
  * @param {GameEndpoint} endpoint
  * @param {import('./protocol.mjs').WorkEvent} event
@@ -162,10 +186,7 @@ export async function postWorkEvent(endpoint, event, options = {}) {
     at: event.at,
   })
   const value = await requestJson(endpoint, 'POST', '/events', payload, JSON_LIMIT, options.timeoutMs ?? DEFAULT_REQUEST_MS)
-  if (value.ok !== true || !['applied', 'duplicate', 'ignored'].includes(value.status)) {
-    throw new Error('invalid game response')
-  }
-  return value
+  return normalizeSuccess(value)
 }
 
 /**
@@ -189,5 +210,5 @@ export async function postWorkEventsBatch(endpoint, events, options = {}) {
   if (value.ok !== true || !Array.isArray(value.results) || value.results.length !== events.length) {
     throw new Error('invalid game response')
   }
-  return value.results
+  return value.results.map(item => (item && item.ok === true ? normalizeSuccess(item) : item))
 }

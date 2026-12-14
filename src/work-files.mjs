@@ -35,12 +35,15 @@ const DIRECTORY_SCRIPT = [
   'if (-not $rule.IdentityReference.Equals($sid) -or $rule.IsInherited -or [int]$rule.AccessControlType -ne 0 -or [int]$rule.FileSystemRights -ne 0x1f01ff -or [int]$rule.InheritanceFlags -ne 3 -or [int]$rule.PropagationFlags -ne 0) { throw "work directory DACL verification failed" }',
 ].join('; ')
 
+// 兼容旧版单用户保护 DACL 与新版 Rust piggy 的用户目录私有继承 ACL（仅允许当前用户、SYSTEM 与 Administrators）。
 const FILE_SCRIPT = [
   '$ErrorActionPreference = "Stop"',
   '$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()',
   '$sid = $identity.User',
   '$ownerSid = $identity.Owner',
   '$sidType = [System.Security.Principal.SecurityIdentifier]',
+  '$systemSid = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-18")',
+  '$adminsSid = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")',
   '$sections = [System.Security.AccessControl.AccessControlSections]',
   '$file = [System.IO.FileInfo]::new($env:PIGGY_WORK_PATH)',
   '$file.Refresh()',
@@ -49,7 +52,9 @@ const FILE_SCRIPT = [
   'if (-not $currentOwner.Equals($sid) -and -not $currentOwner.Equals($ownerSid)) { throw "work file owner mismatch" }',
   '$rules = @($file.GetAccessControl($sections::Access).GetAccessRules($true, $true, $sidType))',
   'if ($rules.Count -eq 0) { throw "work file DACL invalid" }',
-  'foreach ($rule in $rules) { if (-not $rule.IdentityReference.Equals($sid) -or [int]$rule.AccessControlType -ne 0) { throw "work file is not private" } }',
+  '$hasUser = $false',
+  'foreach ($rule in $rules) { $id = $rule.IdentityReference; if ([int]$rule.AccessControlType -ne 0) { throw "work file is not private" }; if ($id.Equals($sid) -or $id.Equals($ownerSid)) { $hasUser = $true; continue }; if (-not $id.Equals($systemSid) -and -not $id.Equals($adminsSid)) { throw "work file is not private" } }',
+  'if (-not $hasUser) { throw "work file DACL invalid" }',
 ].join('; ')
 
 /** @param {string} targetPath */
