@@ -2,7 +2,7 @@
 /** 插件数据目录、可选配置与官方游戏 work-endpoint 自动发现路径解析。 */
 import { lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path'
 
 const MAX_CONFIG_BYTES = 65536
 const MAX_DISCOVERY_META_BYTES = 4096
@@ -19,6 +19,7 @@ export function normalizeAbsPath(value, platform = process.platform) {
   if (typeof value !== 'string') return undefined
   let candidate = value.trim()
   if (!candidate || candidate.includes('\0')) return undefined
+  const pathApi = platform === 'win32' ? win32 : posix
   if (platform === 'win32') {
     if (/^\\\\\?\\UNC\\/i.test(candidate)) {
       candidate = `\\\\${candidate.slice(8)}`
@@ -28,8 +29,8 @@ export function normalizeAbsPath(value, platform = process.platform) {
       return undefined
     }
   }
-  if (!isAbsolute(candidate)) return undefined
-  return resolve(candidate)
+  if (!pathApi.isAbsolute(candidate)) return undefined
+  return pathApi.resolve(candidate)
 }
 
 /** @param {string} filePath @param {number} maxBytes @returns {any} */
